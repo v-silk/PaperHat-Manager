@@ -1,0 +1,78 @@
+name: PaperHat Manager v0.2.4 Windows smoke test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/installer-smoke.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download and verify published installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, BuildNumber, ProductType
+          $setup = Join-Path $env:RUNNER_TEMP 'PaperHatManager-Setup.exe'
+          Invoke-WebRequest -Uri 'https://github.com/v-silk/PaperHat-Manager/releases/download/v0.2.4/PaperHatManager-Setup.exe' -OutFile $setup
+          $expected = '574c8e6cc80489d788ef8820d12e4f4e4243deee66f23a75ca0388a034b84578'
+          if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ine $expected) {
+            throw 'The downloaded installer did not match the pinned SHA-256.'
+          }
+
+      - name: Verify silent install and uninstall
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Join-Path $env:RUNNER_TEMP 'PaperHatManager-Setup.exe'
+          $logs = Join-Path $env:RUNNER_TEMP 'PaperHatInstallerLogs'
+          New-Item -ItemType Directory -Path $logs -Force | Out-Null
+          $registryRoots = @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+          )
+          function Get-PaperHatRegistration {
+            Get-ItemProperty -Path $registryRoots -ErrorAction SilentlyContinue |
+              Where-Object { $_.DisplayName -like 'PaperHat Manager*' }
+          }
+          function Invoke-PaperHatSetup([string] $operation) {
+            $log = Join-Path $logs "$operation.log"
+            $process = Start-Process -FilePath $setup -ArgumentList "/$operation /quiet /norestart /log `"$log`"" -Wait -PassThru
+            Write-Host "$operation returned $($process.ExitCode)"
+            if ($process.ExitCode -ne 0) {
+              Get-ChildItem -LiteralPath $logs -Filter "$operation*.log" | ForEach-Object {
+                Write-Host "Installer log: $($_.Name)"
+                Select-String -LiteralPath $_.FullName -Pattern 'error 0x|return value 3|LaunchCondition|Windows 11|Condition.*false|failed' -Context 2,2 |
+                  Select-Object -Last 20 | ForEach-Object { Write-Host $_ }
+              }
+              throw "PaperHat $operation did not complete successfully (exit $($process.ExitCode)). Check the OS and installer messages above."
+            }
+          }
+          if (@(Get-PaperHatRegistration).Count -ne 0) { throw 'PaperHat is already registered on this runner.' }
+          Invoke-PaperHatSetup 'install'
+          $installed = @(Get-PaperHatRegistration)
+          if (-not ($installed | Where-Object { $_.DisplayVersion -eq '0.2.4' })) {
+            throw 'PaperHat Manager v0.2.4 was not registered after installation.'
+          }
+          $programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)
+          $shortcuts = @(Get-ChildItem -LiteralPath $programs -Filter '*PaperHat*.lnk' -File -Recurse)
+          if ($shortcuts.Count -ne 1) { throw "Expected one PaperHat Start menu shortcut, found $($shortcuts.Count)." }
+          $shell = New-Object -ComObject WScript.Shell
+          $target = $shell.CreateShortcut($shortcuts[0].FullName).TargetPath
+          if (-not $target -or -not (Test-Path -LiteralPath $target -PathType Leaf)) {
+            throw 'The Start menu shortcut did not point to an installed executable.'
+          }
+          Write-Host "Installation, registration, and shortcut target verified: $target"
+          Invoke-PaperHatSetup 'uninstall'
+          if (@(Get-PaperHatRegistration).Count -ne 0) { throw 'PaperHat remains registered after uninstall.' }
+          if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $shortcuts[0].FullName)) {
+            throw 'The installed executable or Start menu shortcut remains after uninstall.'
+          }
+          Write-Host 'Silent install and uninstall passed on this runner. No interactive UI test was performed.'
